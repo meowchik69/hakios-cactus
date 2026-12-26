@@ -1097,7 +1097,7 @@ HakiosPVRUserClient::destroyHwrtSlot(struct pvr_hwrt_slot *hw)
 	}
 	for (int i = 0; i < 2; i++) {
 		if (hw->last_fq[i] != NULL) {
-			(void)pvr_wait_ufo(hw->last_fq[i], hw->last_fseq[i], 500u);
+			(void)pvr_wait_ufo(hw->last_fq[i], hw->last_fseq[i], 2500u);
 			hw->last_fq[i]->done_seq = *(volatile uint32_t *)hw->last_fq[i]->timeline_ufo.va;
 		}
 	}
@@ -2337,7 +2337,7 @@ HakiosPVRUserClient::handleSubmitJobs(struct drm_pvr_ioctl_submit_jobs_args *arg
 				uint32_t lcur = *lu;
 				if ((int32_t)(lcur - hw->last_fseq[di]) < 0) {
 					uint64_t tw0 = pvr_now_us();
-					(void)pvr_wait_ufo(hw->last_fq[di], hw->last_fseq[di], 500u);
+					(void)pvr_wait_ufo(hw->last_fq[di], hw->last_fseq[di], 2500u);
 					uint64_t twd = pvr_now_us() - tw0;
 					gStatWaitUs += twd;
 					if (twd > gStatMaxWaitUs) gStatMaxWaitUs = twd;
@@ -2353,7 +2353,7 @@ HakiosPVRUserClient::handleSubmitJobs(struct drm_pvr_ioctl_submit_jobs_args *arg
 				if ((int32_t)(fq->seqno - fcur) >= 2) {
 					uint32_t wait_target = fq->seqno - 1u;
 					uint64_t tw0 = pvr_now_us();
-					(void)pvr_wait_ufo(fq, wait_target, 500u);
+					(void)pvr_wait_ufo(fq, wait_target, 2500u);
 					uint64_t twd = pvr_now_us() - tw0;
 					gStatWaitUs += twd;
 					if (twd > gStatMaxWaitUs) gStatMaxWaitUs = twd;
@@ -2407,9 +2407,9 @@ HakiosPVRUserClient::handleSubmitJobs(struct drm_pvr_ioctl_submit_jobs_args *arg
 
 			OSIncrementAtomic((SInt32 *)&gPvrSubmits);
 			uint32_t kslot = 0;
-			/* Synchronous combined kick (0 HWRs over 3600+ submits in v13); 500 ms cap with non-fatal HWR recovery so Zink never hits device_lost. */
+			/* Synchronous combined kick (0 HWRs over 3600+ submits in v13); 2500 ms cap with non-fatal HWR recovery so Zink never hits device_lost. */
 			bool sent = mtk_pvr_kccb_send_async(kcmd, &kslot);
-			bool ok_wait = sent && pvr_wait_ufo(fq, fseq, 500u);
+			bool ok_wait = sent && pvr_wait_ufo(fq, fseq, 2500u);
 			if (tripled) gStatTripled++;
 			else gStatPaired++;
 			if (sent && !ok_wait) {
@@ -3109,7 +3109,7 @@ HakiosPVRUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			}
 			break;
 		}
-		bool idle = waitAllQueuesIdle(500u, poll_only);
+		bool idle = waitAllQueuesIdle(2500u, poll_only);
 		if (!idle) {
 			ret = poll_only ? kIOReturnBusy : kIOReturnTimeout;
 		}

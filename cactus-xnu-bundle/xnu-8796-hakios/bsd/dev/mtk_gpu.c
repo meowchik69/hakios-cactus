@@ -238,21 +238,9 @@ mt6357_vcore_check_or_raise(vm_offset_t pwrap, bool allow_raise, uint32_t *mv_ou
 
 /* ---- APMIXED MFGPLL & TOPCKGEN CLK_TOP_MFG_SEL ---- */
 
-#define APMIXED_AP_PLL_CON3     0x000cu
-#define APMIXED_PLLON_CON0      0x0044u
-#define APMIXED_PLLON_CON1      0x0048u
 #define APMIXED_MFGPLL_CON0     0x024cu
 #define APMIXED_MFGPLL_CON1     0x0250u
 #define APMIXED_MFGPLL_PWR_CON0 0x0258u
-#define FHCTL_HP_EN             0x0e04u
-#define FHCTL_CLK_CON           0x0e08u
-#define FHCTL_RST_CON           0x0e0cu
-#define FHCTL_SLOPE0            0x0e10u
-#define FHCTL3_CFG              0x0e78u
-#define FHCTL3_UPDNLMT          0x0e7cu
-#define FHCTL3_DDS              0x0e80u
-#define FHCTL3_DVFS             0x0e84u
-#define FHCTL3_MON              0x0e88u
 #define PLL_PWR_ON              (1u << 0)
 #define PLL_ISO_EN              (1u << 1)
 #define PLL_BASE_EN             (1u << 0)
@@ -271,23 +259,12 @@ pll_con1_to_mhz(uint32_t con1)
 }
 
 static uint32_t
-mfgpll_enable_target(vm_offset_t apmixed, uint32_t target_mhz)
+mfgpll_enable_650mhz(vm_offset_t apmixed)
 {
-	/* Match Linux clk-mt6765.c mtk_apmixedsys_init() so MFGPLL exits LK HW-mode lock. */
-	wr32(apmixed, APMIXED_AP_PLL_CON3, rd32(apmixed, APMIXED_AP_PLL_CON3) & 0xFFFFFFE1u);
-	wr32(apmixed, APMIXED_PLLON_CON0, rd32(apmixed, APMIXED_PLLON_CON0) & 0x01041041u);
-	wr32(apmixed, APMIXED_PLLON_CON1, rd32(apmixed, APMIXED_PLLON_CON1) & 0x01041041u);
-
-	/* posdiv = 4 (2 << 24): VCO = target_mhz * 4 (2280 MHz -> 570 MHz on cactus, 2600 -> 650 on dandelion). */
-	uint32_t vco_mhz = target_mhz * 4u;
-	uint32_t pcw = ((vco_mhz << 14) / 26u) & 0x3fffffu;
+	/* Exact v13/dandelion sequence: never touch AP_PLL_CON3/PLLON_CON0/1 (triggers SPM clock glitching without SPM). */
+	uint32_t pcw = ((2600u << 14) / 26u) & 0x3fffffu;
 	uint32_t con1 = (2u << 24) | pcw;
-	uint32_t con0 = rd32(apmixed, APMIXED_MFGPLL_CON0);
 
-	if ((con0 & PLL_BASE_EN) != 0u) {
-		wr32(apmixed, APMIXED_MFGPLL_CON0, con0 & ~PLL_BASE_EN);
-		delay(10);
-	}
 	wr32(apmixed, APMIXED_MFGPLL_PWR_CON0, rd32(apmixed, APMIXED_MFGPLL_PWR_CON0) | PLL_PWR_ON);
 	delay(2);
 	wr32(apmixed, APMIXED_MFGPLL_PWR_CON0, rd32(apmixed, APMIXED_MFGPLL_PWR_CON0) & ~PLL_ISO_EN);
@@ -299,12 +276,7 @@ mfgpll_enable_target(vm_offset_t apmixed, uint32_t target_mhz)
 	wr32(apmixed, APMIXED_MFGPLL_CON1, con1 | PLL_PCW_CHG);
 	delay(30);
 
-	uint32_t post_con1 = rd32(apmixed, APMIXED_MFGPLL_CON1);
-	uint32_t mhz = pll_con1_to_mhz(post_con1);
-	/* Keep clean native PLL clock (350 MHz @ 800 mV on MT6761 SEG1; FHCTL3 474 MHz causes shader artifacts & CTX_RESET). */
-	hakios_keep("mtk_gpu: MFGPLL post CON0=%#x CON1=%#x (%u MHz)",
-	    rd32(apmixed, APMIXED_MFGPLL_CON0), post_con1, mhz);
-	return mhz;
+	return pll_con1_to_mhz(rd32(apmixed, APMIXED_MFGPLL_CON1));
 }
 
 /* ---- SPM MT6765 MFG power domains ---- */
@@ -1729,11 +1701,8 @@ mtk_gpu_init(void)
 	}
 	g_pvr_vcore_mv = vcore_mv;
 
-	/* 2. Park CLK_TOP_MFG_SEL -> clk26m (0), program MFGPLL (570 MHz cactus / 650 MHz dandelion), switch -> MFGPLL (1). */
-	wr32(top, TOP_CLK_CFG_1_CLR, 0x3u | (1u << 7));
-	wr32(top, TOP_CLK_CFG_UPDATE, 1u << 4);
-	delay(20);
-	g_pvr_clk_mhz = mfgpll_enable_target(apmixed, strcmp(board->name, "cactus") == 0 ? 570u : 650u);
+	/* 2. Enable MFGPLL and switch CLK_TOP_MFG_SEL -> MFGPLL (exact v13 sequence). */
+	g_pvr_clk_mhz = mfgpll_enable_650mhz(apmixed);
 	wr32(top, TOP_CLK_CFG_1_CLR, 0x3u | (1u << 7));
 	wr32(top, TOP_CLK_CFG_1_SET, 1u);
 	wr32(top, TOP_CLK_CFG_UPDATE, 1u << 4);
