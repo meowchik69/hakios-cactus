@@ -1,0 +1,31 @@
+# Build outputs & packed images
+out/
+cactus-xnu-bundle/shim/out/
+cactus-xnu-bundle/xnu-8796-hakios/BUILD/
+cactus-xnu-bundle/xnu-kernel-mtk-helio/kernel/deps/
+cactus-xnu-bundle/xnu-kernel-mtk-helio/userland/obj/
+cactus-xnu-bundle/xnu-kernel-mtk-helio/userland/root/
+cactus-xnu-bundle/xnu-kernel-mtk-helio/userland/root.apfs
+cactus-xnu-bundle/xnu-kernel-mtk-helio/userland/system.apfs
+cactus-xnu-bundle/xnu-kernel-mtk-helio/userland/hello
+cactus-xnu-bundle/xnu-kernel-mtk-helio/system/
+
+# Local workspace symlinks
+cactus-xnu-bundle/theos
+
+# Compiled artifacts & proprietary images
+*.o
+*.a
+*.d
+*.img
+*.simg
+*.payload
+*.apfs
+*.dmg
+*.ipsw
+*.elf
+*.map
+*.log
+__pycache__/
+*.pyc
+.DS_Store

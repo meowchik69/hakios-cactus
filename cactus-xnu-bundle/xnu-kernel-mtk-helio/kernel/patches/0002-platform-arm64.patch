@@ -1,0 +1,1503 @@
+diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -205,6 +205,15 @@ kmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
+ 		error = EINVAL;
+ 		break;
+ 
++	case TIOCSCTTY:
++		/*
++		 * The console is every daemon's standard error in this system. If
++		 * the first session leader to open it took it for its controlling
++		 * terminal, its exit would revoke the console for all the others.
++		 */
++		error = ENOTTY;
++		break;
++
+ 	/* Bodge in the CLOCAL flag as the km device is always local */
+ 	case TIOCSETA_32:
+ 	case TIOCSETAW_32:
+@@ -252,6 +261,9 @@ fallthrough:
+  *		assumptions here, this routine should be static (and
+  *		inlined, given there is only one call site).
+  */
++
++extern void loader_log_putc(char c);
++
+ int
+ kmputc(__unused dev_t dev, char c)
+ {
+@@ -363,6 +375,8 @@ kmoutput(struct tty * tp)
+ 		for (cp = buf; cp < &buf[cc]; cp++) {
+ 			/* output the buffer one charatcer at a time */
+ 			*cp = *cp & 0x7f;
++			/* What user space writes to /dev/console also goes to the loader's log. */
++			loader_log_putc((char)*cp);
+ 		}
+ 		if (cc > 1) {
+ 			console_write((char *)buf, cc);
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -73,6 +73,9 @@
+ #include <sys/kdebug.h>
+ 
+ #include <pexpert/pexpert.h>
++#if defined(__arm64__)
++#include <arm64/psci_smp.h>
++#endif
+ 
+ #include <console/serial_protos.h>
+ 
+@@ -93,6 +96,126 @@
+ 
+ extern void     patch_low_glo(void);
+ extern int      serial_init(void);
++
++#if DEVELOPMENT || DEBUG
++// Temporary probe. DarwinBoot's bootstrap table keeps a 6 MiB identity mapping
++// of the GOP framebuffer so these writes remain visible after MMU enable.
++extern unsigned char iso_font[256 * 16];
++static unsigned long fb_base, fb_stride;
++static unsigned int fb_width, fb_height, fb_x, fb_y;
++static bool fb_log_enabled;
++void arm_framebuffer_log_init(boot_args *a) {
++ if (!a || !a->Video.v_baseAddr || a->Video.v_width < 16 || a->Video.v_height < 160 || a->Video.v_rowBytes < a->Video.v_width * 4) return;
++ fb_base=a->Video.v_baseAddr; fb_stride=a->Video.v_rowBytes; fb_width=a->Video.v_width; fb_height=a->Video.v_height; fb_x=8; fb_y=8; fb_log_enabled=true;
++}
++bool arm_framebuffer_console_enabled(void) { return fb_log_enabled; }
++void arm_framebuffer_log_disable(void) { fb_log_enabled=false; }
++void arm_framebuffer_log_rebase(void) { if (fb_log_enabled) fb_base=phystokv(fb_base); }
++static bool fb_write_combined;
++static bool fb_in_scroll;
++void arm_framebuffer_log_putc(char c);
++void arm_framebuffer_log_flush(void);
++extern void hakios_log_stream_putc(char c);
++
++void arm_framebuffer_log_set_base(unsigned long va)
++{
++ if (!fb_log_enabled || !va) return;
++ arm_framebuffer_log_flush();
++ fb_base = va;
++ fb_write_combined = true;
++}
++
++static void arm_framebuffer_flush_range(unsigned long start, unsigned long bytes)
++{
++ unsigned long line, end;
++ if (fb_write_combined) return;
++ line = start & ~63UL;
++ end = (start + bytes + 63UL) & ~63UL;
++ for (; line < end; line += 64UL) __asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
++}
++
++static void arm_framebuffer_log_sync(void)
++{
++ __asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* Flush the text line being drawn: once per line instead of once per character. */
++void arm_framebuffer_log_flush(void)
++{
++ unsigned long start, end;
++ if (!fb_log_enabled || fb_x <= 8) return;
++ start = fb_base + fb_y * fb_stride + 8 * sizeof(unsigned int);
++ end = fb_base + (fb_y + 15) * fb_stride + fb_x * sizeof(unsigned int);
++ arm_framebuffer_flush_range(start, end - start);
++ arm_framebuffer_log_sync();
++}
++
++static void arm_framebuffer_clear_rows(unsigned int y0, unsigned int rows)
++{
++ unsigned int y, x;
++ for (y = y0; y < y0 + rows && y < fb_height; y++) {
++  unsigned long addr = fb_base + y * fb_stride;
++  if ((addr & 7UL) == 0 && (fb_width & 1U) == 0) {
++   volatile unsigned long long *row = (volatile unsigned long long *)addr;
++   for (x = 0; x < fb_width / 2; x++) row[x] = 0xff000000ff000000ULL;
++  } else {
++   volatile unsigned int *row = (volatile unsigned int *)addr;
++   for (x = 0; x < fb_width; x++) row[x] = 0xff000000U;
++  }
++ }
++}
++
++static void arm_framebuffer_log_scroll(void)
++{
++ /* Write-only wrap: reading back from write-combining framebuffer memory stalls the CPU. */
++ if (fb_in_scroll) return;
++ fb_in_scroll = true;
++ fb_y = 8;
++ arm_framebuffer_clear_rows(8, 32);
++ arm_framebuffer_flush_range(fb_base + 8 * fb_stride, 32UL * fb_stride);
++ arm_framebuffer_log_sync();
++ fb_in_scroll = false;
++}
++
++void arm_framebuffer_log_putc(char c)
++{
++ unsigned int r, col;
++ volatile unsigned int *p;
++ if (c == '\r') return;
++ hakios_log_stream_putc(c);
++ if (!fb_log_enabled) return;
++ if (c == '\n' || fb_x + 8 >= fb_width - 16) {
++  arm_framebuffer_log_flush();
++  fb_x = 8;
++  fb_y += 16;
++  if (fb_y > fb_height - 128) {
++   arm_framebuffer_log_scroll();
++  } else {
++   /* Clear the line we are about to draw (and a thin gap below) so wrapped text stays readable. */
++   arm_framebuffer_clear_rows(fb_y, 16);
++   if (fb_y + 16 < fb_height - 128) {
++    arm_framebuffer_clear_rows(fb_y + 16, 4);
++   }
++  }
++ }
++ if (c == '\n') return;
++ for (r = 0; r < 16; r++) {
++  p = (volatile unsigned int *)(fb_base + (fb_y + r) * fb_stride + fb_x * 4);
++  unsigned char bits = iso_font[(unsigned char)c * 16 + r];
++  if ((((unsigned long)p) & 7UL) == 0) {
++   volatile unsigned long long *p64 = (volatile unsigned long long *)p;
++   p64[0] = ((bits & 1U) ? 0xffffffffULL : 0xff000000ULL) | (((bits & 2U) ? 0xffffffffULL : 0xff000000ULL) << 32);
++   p64[1] = ((bits & 4U) ? 0xffffffffULL : 0xff000000ULL) | (((bits & 8U) ? 0xffffffffULL : 0xff000000ULL) << 32);
++   p64[2] = ((bits & 16U) ? 0xffffffffULL : 0xff000000ULL) | (((bits & 32U) ? 0xffffffffULL : 0xff000000ULL) << 32);
++   p64[3] = ((bits & 64U) ? 0xffffffffULL : 0xff000000ULL) | (((bits & 128U) ? 0xffffffffULL : 0xff000000ULL) << 32);
++  } else {
++   for (col = 0; col < 8; col++) p[col] = (bits & (1U << col)) ? 0xffffffffU : 0xff000000U;
++  }
++ }
++ fb_x += 8;
++}
++
++#endif
+ extern void sleep_token_buffer_init(void);
+ 
+ extern vm_offset_t intstack_top;
+@@ -335,7 +458,9 @@ arm_setup_pre_sign(void)
+  */
+ 
+ __startup_func
++
+ void
++
+ arm_init(
+ 	boot_args       *args)
+ {
+@@ -347,6 +472,7 @@ arm_init(
+ 	unsigned int dt_entry_size = 0;
+ 
+ 	arm_setup_pre_sign();
++	arm_framebuffer_log_init(args);
+ 
+ 	arm_slide_rebase_and_sign_image();
+ 
+@@ -395,7 +521,7 @@ arm_init(
+ 		/*
+ 		 * Select the advertised kernel page size.
+ 		 */
+-		if (args->memSize > 1ULL * 1024 * 1024 * 1024) {
++		if (1 /* MT6765: the 16.5 userland and dyld shared cache require 16K software pages */ || args->memSize > 1ULL * 1024 * 1024 * 1024) {
+ 			/*
+ 			 * arm64 device with > 1GB of RAM:
+ 			 * kernel uses 16KB pages.
+@@ -673,6 +799,9 @@ arm_init_cpu(
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++#if defined(GENERIC_PSCI_SMP)
++	psci_smp_cpu_reached(PSCI_SMP_CPU_IN_KERNEL);
++#endif
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs();
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -79,6 +79,9 @@
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_internal.h>
+ #include <arm/misc_protos.h>
++#if defined(__arm64__)
++#include <arm64/psci_smp.h>
++#endif
+ #include <libkern/OSKextLibPrivate.h>
+ #include <vm/vm_kern.h>
+ #include <kern/kern_cdata.h>
+@@ -1156,6 +1159,13 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
+ 			found_SIGPdebug = true;
+ 			break;
+ 		}
++#if defined(GENERIC_PSCI_SMP)
++		/*
++		 * The panic this processor is waiting out ends in a return to the boot loader:
++		 * its interrupts are off here, so this is where it is told (psci_smp.c).
++		 */
++		psci_smp_stop_here();
++#endif
+ 		__builtin_arm_wfe();
+ 	}
+ 	os_atomic_clear_exclusive();
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -93,6 +93,8 @@
+ 
+ #include <pexpert/device_tree.h>
+ 
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ #include <san/kasan.h>
+ #include <sys/cdefs.h>
+ 
+@@ -2576,9 +2578,23 @@ static bool need_ram_ranges_init = true;
+  * @param ppn page number to check
+  */
+ bool
+-pmap_is_bad_ram(__unused ppnum_t ppn)
+-{
++pmap_is_bad_ram(ppnum_t ppn)
++{
++#if defined(MT6765)
++	pmap_paddr_t pa = ptoa(ppn);
++	return (pa >= 0x70000000ULL && pa < 0x72A00000ULL) ||
++	       (pa >= 0x78000000ULL && pa < 0x78200000ULL) ||
++	       (pa >= 0x7C000000ULL && pa < 0x80000000ULL) ||
++	       (pa >= 0x8D000000ULL && pa < 0x96800000ULL) ||
++	       (pa >= 0x9F800000ULL && pa < 0xA0000000ULL) ||
++	       (pa >= 0xB0000000ULL && pa < 0xB0400000ULL) ||
++	       (pa >= 0xBE000000ULL && pa < 0xBE400000ULL) ||
++	       (pa >= 0xBF000000ULL && pa < 0xBF400000ULL) ||
++	       (pa >= 0xBFC00000ULL && pa < 0xC0000000ULL);
++#else
++	(void)ppn;
+ 	return false;
++#endif
+ }
+ 
+ /**
+@@ -4676,8 +4692,8 @@ pmap_page_protect_options_with_flush_range(
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+-				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu, pte_p=%p, pve_p=%p",
++				    ppnum, pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -6877,7 +6893,8 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
+-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++	/* (hakios: the page number is 32 bits wide and memory goes on above 4 GB: widen before shifting) */
++	flush_dcache((vm_offset_t) pp << PAGE_SHIFT, PAGE_SIZE, TRUE);
+ }
+ 
+ #if CONFIG_COREDUMP
+@@ -11623,7 +11640,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
++	/* No PPL on this platform: nothing to lock down. */
++	(void)kva; (void)size; (void)ppl_writable;
+ #endif
+ }
+ 
+@@ -11633,7 +11651,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
++	/* No PPL on this platform: nothing to lock down. */
++	(void)kva; (void)size; (void)ppl_writable;
+ #endif
+ }
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -112,7 +112,13 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++/*
++ * With 4K pages every GB of DRAM costs one L2 page in each of the two
++ * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
++ * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
++ * several GB next to the kernel.
++ */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ typedef uint64_t tt_entry_t; /* translation table entry type */
+@@ -442,7 +448,7 @@ struct pmap {
+ #if HAS_APPLE_PAC
+ 	bool disable_jop;
+ #else
+-	bool reserved10;
++	bool reserved12;
+ #endif /* HAS_APPLE_PAC */
+ 
+ 	bool reserved11;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -361,7 +361,11 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
++#if defined(MT6765)
++#define PTOV_TABLE_SIZE 16
++#else
+ #define PTOV_TABLE_SIZE 8
++#endif
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+@@ -1599,8 +1603,56 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
+ 
++#if defined(MT6765)
++	/*
++	 * Carve out hardware-reserved EMI-MPU / framebuffer holes so the kernel
++	 * physmap never maps or speculatively prefetches them (all 2 MiB aligned):
++	 *   0x70000000..0x72A00000 (42 MiB)  TEEI TrustZone
++	 *   0x7EC00000..0x80000000 (20 MiB)  Framebuffer + SSPM + log_store
++	 *   0x8D000000..0x96800000 (152 MiB) MD1 modem (EMI MPU)
++	 */
++	{
++		static const struct {
++			pmap_paddr_t start;
++			pmap_paddr_t end;
++		} mt6765_holes[] = {
++			{ 0x70000000ULL, 0x72A00000ULL },
++			{ 0x78000000ULL, 0x78200000ULL },
++			{ 0x7C000000ULL, 0x80000000ULL },
++			{ 0x8D000000ULL, 0x96800000ULL },
++			{ 0x9F800000ULL, 0xA0000000ULL },
++			{ 0xB0000000ULL, 0xB0400000ULL },
++			{ 0xBE000000ULL, 0xBE400000ULL },
++			{ 0xBF000000ULL, 0xBF400000ULL },
++			{ 0xBFC00000ULL, 0xC0000000ULL },
++		};
++		pmap_paddr_t cur = args->topOfKernelData;
++
++		for (size_t hi = 0; hi < sizeof(mt6765_holes) / sizeof(mt6765_holes[0]); hi++) {
++			if (cur >= real_avail_end) {
++				break;
++			}
++			if (mt6765_holes[hi].end <= cur) {
++				continue;
++			}
++			if (mt6765_holes[hi].start > cur) {
++				pmap_paddr_t seg_end = MIN(mt6765_holes[hi].start, real_avail_end);
++				arm_vm_physmap_slide(temp_ptov_table, (cur - gPhysBase + gVirtBase),
++				    seg_end - cur, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++			}
++			if (mt6765_holes[hi].end > cur) {
++				cur = mt6765_holes[hi].end;
++			}
++		}
++		if (cur < real_avail_end) {
++			arm_vm_physmap_slide(temp_ptov_table, (cur - gPhysBase + gVirtBase),
++			    real_avail_end - cur, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++		}
++	}
++#else
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
++#endif
+ 
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+@@ -1811,6 +1863,11 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 
+ #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
++#if DEVELOPMENT || DEBUG
++extern void arm_framebuffer_log_disable(void);
++extern void arm_framebuffer_log_rebase(void);
++#else
++#endif
+ 
+ void
+ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2145,7 +2202,17 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	ml_enable_monitor();
+ 
++#if DEVELOPMENT || DEBUG
++	boolean_t keep_bootstrap_ttbr0 = FALSE;
++	PE_parse_boot_argn("xnu_fb_keep_ttbr0", &keep_bootstrap_ttbr0, sizeof(keep_bootstrap_ttbr0));
++	if (keep_bootstrap_ttbr0) {
++	} else {
++		set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
++		arm_framebuffer_log_rebase();
++	}
++#else
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
++#endif
+ 
+ 	flush_mmu_tlb();
+ 	kva_active = TRUE;
+@@ -2200,8 +2267,37 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		flush_mmu_tlb();
+ 	}
+ 
++#if defined(MT6765)
++	{
++		static const struct {
++			pmap_paddr_t start;
++			pmap_paddr_t end;
++		} mt6765_holes[] = {
++			{ 0x70000000ULL, 0x72A00000ULL },
++			{ 0x78000000ULL, 0x78200000ULL },
++			{ 0x7C000000ULL, 0x80000000ULL },
++			{ 0x8D000000ULL, 0x96800000ULL },
++			{ 0x9F800000ULL, 0xA0000000ULL },
++			{ 0xB0000000ULL, 0xB0400000ULL },
++			{ 0xBE000000ULL, 0xBE400000ULL },
++			{ 0xBF000000ULL, 0xBF400000ULL },
++			{ 0xBFC00000ULL, 0xC0000000ULL },
++		};
++		uint64_t hole_bytes = 0;
++		for (size_t hi = 0; hi < sizeof(mt6765_holes) / sizeof(mt6765_holes[0]); hi++) {
++			pmap_paddr_t hs = MAX(mt6765_holes[hi].start, gPhysBase);
++			pmap_paddr_t he = MIN(mt6765_holes[hi].end, avail_end);
++			if (he > hs) {
++				hole_bytes += (he - hs);
++			}
++		}
++		sane_size = mem_size - (avail_start - gPhysBase) - hole_bytes;
++		max_mem = mem_size - hole_bytes;
++	}
++#else
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
++#endif
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+@@ -2245,7 +2341,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #endif
+ #endif
+ 	pmap_bootstrap(dynamic_memory_begin);
+-
+ 	disable_preemption();
+ 
+ 	/*
+diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+--- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
++++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+@@ -28,7 +28,7 @@
+ // #include <Availability.h>
+ #include <sys/cdefs.h>
+ 
+-#if defined(__clang__) && ((defined(__apple_build_version__) && __apple_build_version__ > 5010000))
++#if defined(__clang__) && (!defined(__apple_build_version__) || __apple_build_version__ > 5010000)
+ #define __USES_V_CRYPTO_INTRINSICS 1
+ #else
+ #define __USES_V_CRYPTO_INTRINSICS 0
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -568,7 +568,12 @@ cpu_idle(void)
+ #endif /* MONOTONIC */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(GENERIC_PSCI_SMP)
++		/*
++		 * (Not on the generic boards either. There a core keeps its cache while it waits,
++		 * and this would empty it by set and way every time: slow, wrong among several
++		 * processors, and under a hypervisor every one of those instructions is a trap.)
++		 */
+ 		platform_cache_idle_enter();
+ #endif
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -477,10 +477,7 @@ machine_startup(__unused boot_args * args)
+ 
+ 	machine_conf();
+ 
+-
+-	/*
+-	 * Kick off the kernel bootstrap.
+-	 */
++	/* Kick off the kernel bootstrap. */
+ 	kernel_bootstrap();
+ 	/* NOTREACHED */
+ }
+@@ -734,6 +731,8 @@ ml_get_machine_mem(void)
+ 	return machine_info.memory_size;
+ }
+ 
++extern void loader_return(void);
++
+ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+@@ -745,6 +744,8 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
++	loader_return();
+ 	while (1) {
+ 		;
+ 	}
+@@ -932,6 +933,99 @@ ml_read_chip_revision(unsigned int *rev __unused)
+ #endif
+ }
+ 
++/*
++ * The slower cores (an L2 access penalty, or the loader's "small-core"): each is made the SMT
++ * sibling ("secondary") of a faster core of its own, and the scheduler then treats it as XNU
++ * treats the second thread of a hyperthreaded core: a thread is put on it only when no faster
++ * core is idle or running something of lower priority; it looks for work only when none of
++ * them is idle; and what runs on it goes back to the run queue at every rescheduling, to be
++ * put on a faster core that has come free meanwhile. (XNU itself pairs such a core with the
++ * boot processor, which allows one of them; the phone has three: with cpus=8, cores 3, 2 and
++ * 1 go with 4, 5 and 6, so that 7, the boot core and the fastest, where real-time threads go
++ * first, stays alone: the scheduler idles a secondary while its primary runs a real-time
++ * thread.)
++ */
++static uint32_t small_cores_apart = 2;          /* boot-arg small_cores, read in ml_parse_cpu_topology() (before tunables are) */
++static int ml_slow_core_partner[MAX_CPUS];      /* by cpu_id: the faster core it is paired with, -1 if none */
++
++static void
++ml_choose_slow_core_partners(void)
++{
++	bool taken[MAX_CPUS] = { false };
++
++	for (int i = 0; i < MAX_CPUS; i++) {
++		ml_slow_core_partner[i] = -1;
++	}
++	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
++		int partner = -1;
++
++		if (topology_info.cpus[i].l2_access_penalty == 0) {
++			continue;
++		}
++		/* the last fast core not yet taken; the boot core only if there is no other */
++		for (int j = (int)topology_info.num_cpus - 1; j >= 0; j--) {
++			if (topology_info.cpus[j].l2_access_penalty != 0 || taken[j]) {
++				continue;
++			}
++			if (&topology_info.cpus[j] == topology_info.boot_cpu) {
++				if (partner < 0) {
++					partner = j;
++				}
++				continue;
++			}
++			partner = j;
++			break;
++		}
++		if (partner >= 0) {
++			taken[partner] = true;
++			ml_slow_core_partner[i] = partner;
++		}
++	}
++}
++
++extern void loader_log_line(const char *line);
++
++/* At the registration of each processor: pairs it with its partner, if that one is registered too. */
++static void
++ml_pair_slow_processors(int cpu_id)
++{
++	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
++		int partner = ml_slow_core_partner[i];
++		processor_t slow, fast;
++		char line[128];
++
++		if (partner < 0 || (i != cpu_id && partner != cpu_id)) {
++			continue;
++		}
++		slow = processor_array[i];
++		fast = processor_array[partner];
++		if (slow == PROCESSOR_NULL || fast == PROCESSOR_NULL || slow->processor_primary == fast) {
++			continue;
++		}
++		sched_slow_secondaries = small_cores_apart >= 2;
++		processor_set_primary(slow, fast);
++		snprintf(line, sizeof(line), "cpu %d (phys id 0x%x) is a slower core: the scheduler uses it after cpu %d (phys id 0x%x)\n",
++		    i, topology_info.cpus[i].phys_id, partner, topology_info.cpus[partner].phys_id);
++		printf("%s", line);
++		loader_log_line(line);          /* (the kernel's own log of a run keeps only its end) */
++	}
++}
++
++/* How long processor cpu_id has been idle since it started, in mach_absolute_time() units (hakios_cpufreq.c's cpuload). */
++bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
++
++bool
++ml_cpu_idle_time(int cpu_id, uint64_t *idle)
++{
++	struct recount_usage usage = { 0 };
++
++	if (cpu_id < 0 || cpu_id >= MAX_SCHED_CPUS || processor_array[cpu_id] == PROCESSOR_NULL) {
++		return false;
++	}
++	recount_processor_usage(&processor_array[cpu_id]->pr_recount, &usage, idle);
++	return true;
++}
++
+ void
+ ml_parse_cpu_topology(void)
+ {
+@@ -945,6 +1039,7 @@ ml_parse_cpu_topology(void)
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
++	PE_parse_boot_argn("small_cores", &small_cores_apart, sizeof(small_cores_apart));
+ 
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+@@ -1005,6 +1100,20 @@ ml_parse_cpu_topology(void)
+ 		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+ 
+ 		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
++		/*
++		 * A core the boot loader calls small (on the phone the Cortex-A55s; the Cortex-A78 the
++		 * kernel boots on is about 2.5 times as fast) is to be used only when the faster ones are all
++		 * busy: what XNU does with a core that has an L2 access penalty (ml_pair_slow_processors()).
++		 * The loader gives it a name of its own because a kernel without that function would make
++		 * every such core the sibling of the boot processor, and stop at the assertion that a
++		 * processor has only one. Boot-arg small_cores=0: all cores alike, as before; 1: paired as
++		 * XNU pairs the two threads of a hyperthreaded core (a secondary kept idle while its primary
++		 * runs a real-time thread, and so on); 2 (the default): as cores of their own (see
++		 * sched_slow_secondaries in osfmk/kern/sched.h).
++		 */
++		if (cpu->l2_access_penalty == 0 && ml_readprop(child, "small-core", 0) != 0 && small_cores_apart) {
++			cpu->l2_access_penalty = 1;
++		}
+ 		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+ 		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+ 		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+@@ -1107,6 +1216,7 @@ ml_parse_cpu_topology(void)
+ 	cluster_offsets[0] = 0;
+ #endif
+ 	assert(topology_info.boot_cpu != NULL);
++	ml_choose_slow_core_partners();
+ 	ml_read_chip_revision(&topology_info.chip_revision);
+ 
+ 	/*
+@@ -1427,17 +1537,15 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, this_cpu_datap);
+ 	if (!is_boot_cpu) {
+ 		processor_init(processor, this_cpu_datap->cpu_number, pset);
+-
+-		if (this_cpu_datap->cpu_l2_access_penalty) {
+-			/*
+-			 * Cores that have a non-zero L2 access penalty compared
+-			 * to the boot processor should be de-prioritized by the
+-			 * scheduler, so that threads use the cores with better L2
+-			 * preferentially.
+-			 */
+-			processor_set_primary(processor, master_processor);
+-		}
+ 	}
++	/*
++	 * Cores that have a non-zero L2 access penalty compared
++	 * to the boot processor should be de-prioritized by the
++	 * scheduler, so that threads use the cores with better L2
++	 * preferentially. (Each with a faster core of its own, not all with the boot
++	 * processor: see ml_choose_slow_core_partners().)
++	 */
++	ml_pair_slow_processors(this_cpu_datap->cpu_number);
+ 
+ 	*processor_out = processor;
+ 	*ipi_handler_out = cpu_signal_handler;
+@@ -2237,8 +2345,16 @@ _enable_virtual_timer(void)
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++#else
++	/*
++	 * When running at EL1 under a third-party hypervisor (e.g. Qualcomm's),
++	 * the EL1 physical timer registers are trapped and the access faults.
++	 * The guest only owns the virtual timer.
++	 */
++#endif
+ }
+ 
+ void
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -205,7 +205,7 @@
+ /* D-Cache, 160KB for Firestorm, 8-way. 64KB for Icestorm, 6-way. */
+ #define MMU_CLINE   6                      /* cache line size is 1<<MMU_CLINE (64) */
+ 
+-#elif defined (BCM2837) /* Raspberry Pi 3 */
++#elif defined (BCM2837) || defined (MT6765) /* Cortex-A53 ARMv8.0-A */
+ 
+ /* I-Cache. We don't have detailed spec so we just follow the ARM technical reference. */
+ #define MMU_I_CLINE 6
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -126,6 +126,55 @@ LEXT(LowResetVectorBase)
+ 	.globl EXT(reset_vector)
+ LEXT(reset_vector)
+ 	// Preserve x0 for start_first_cpu, if called
++#if defined(GENERIC_PSCI_SMP)
++	/*
++	 * MediaTek's firmware (ARM Trusted Firmware, with SCR_EL3.HCE set)
++	 * starts a core through PSCI at non-secure EL2. The loader puts the
++	 * boot processor at EL1 (jump_to_kernel in loader/start.S) with
++	 * nothing but HCR_EL2.RW and an eret; do the same here: make EL1
++	 * AArch64, take the EL2 traps out of the way, and drop to EL1h.
++	 */
++	mrs		x11, CurrentEL
++	cmp		x11, #8					// EL2 (2 << 2)?
++	b.ne		Lreset_at_el1
++	mov		x11, #(1 << 31)				// HCR_EL2.RW: EL1 is AArch64
++	msr		HCR_EL2, x11
++	msr		CPTR_EL2, xzr				// no FP/SIMD traps to EL2
++	msr		MDCR_EL2, xzr				// no debug traps to EL2
++	mov		x11, #3					// CNTHCTL_EL2: EL1PCEN | EL1PCTEN
++	msr		CNTHCTL_EL2, x11
++	msr		CNTVOFF_EL2, xzr			// virtual counter = physical counter
++	adrp	x11, EXT(psci_smp_midr)@page		// EL1 sees the hardware MIDR
++	add		x11, x11, EXT(psci_smp_midr)@pageoff
++	ldr		w11, [x11]
++	msr		VPIDR_EL2, x11
++	mov		x11, #0x3c5				// EL1h, DAIF masked
++	msr		SPSR_EL2, x11
++	adr		x11, Lreset_at_el1
++	msr		ELR_EL2, x11
++	isb
++	eret
++Lreset_at_el1:
++	/*
++	 * A core that the firmware has just started for us (PSCI CPU_ON, see
++	 * psci_smp.c) has no vectors at all, and under a third-party hypervisor
++	 * even the OS lock write can trap: vectors first. Not the boot
++	 * processor's early ones, which hand the exception to the boot loader:
++	 * that is not for this core to do.
++	 */
++	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	adrp	x0, EXT(LowSecondaryExceptionVectorBase)@page
++	add		x0, x0, EXT(LowSecondaryExceptionVectorBase)@pageoff
++	msr		VBAR_EL1, x0
++	isb
++	// The MMU and the caches are off, says PSCI; of the rest of SCTLR it
++	// says nothing. Only the bits that must be set, until common_start.
++	MOV64	x0, 0x30D00800
++	msr		SCTLR_EL1, x0
++	isb
++	// Unlock the core for debugging
++	msr		OSLAR_EL1, xzr
++#else /* defined(GENERIC_PSCI_SMP) */
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+@@ -136,6 +185,7 @@ LEXT(reset_vector)
+ 	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	msr     VBAR_EL1, x0
+ #endif
++#endif /* defined(GENERIC_PSCI_SMP) */
+ 
+ 
+ 
+@@ -143,7 +193,9 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
++#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
++	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
++	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+@@ -233,40 +285,175 @@ LEXT(_start)
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	/* EL1 SP1 */
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	/* EL0 64 */
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	/* EL0 32 */
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
++
++/*
++ * Early-boot exceptions used to spin here. When the XNU loader has patched
++ * the address of its return stub into the slot below, report the exception
++ * to it instead (see osfmk/arm64/loader_return.c):
++ *   x0/x1 = PA/length of the captured kernel log, x2 = 1 (early exception),
++ *   x3 = ESR, x4 = ELR, x5 = FAR, x6 = LR, x7 = SP
++ * This vector is only installed while VBAR holds a physical address, so
++ * PC-relative addressing yields physical addresses, MMU on (V=P) or off.
++ */
++	.align	3
++Lloader_early_exception:
++	mov		x6, lr
++	mov		x7, sp
++	mrs		x3, ESR_EL1
++	mrs		x4, ELR_EL1
++	mrs		x5, FAR_EL1
++	adrp	x0, EXT(loader_log)@page
++	add		x0, x0, EXT(loader_log)@pageoff
++	adrp	x1, EXT(loader_log_len)@page
++	add		x1, x1, EXT(loader_log_len)@pageoff
++	ldr		w1, [x1]
++	// Write the log back to RAM: cached copies are lost once the MMU is off
++	mov		x9, x0
++	add		x10, x0, x1
++1:
++	dc		cvac, x9
++	add		x9, x9, #64
++	cmp		x9, x10
++	b.lo	1b
++	dsb		sy
++	mov		x2, #1
++	mrs		x9, SCTLR_EL1
++	bic		x9, x9, #1
++	msr		SCTLR_EL1, x9
++	isb
++	adr		x9, Lloader_stub_slot
++	ldr		x9, [x9, #8]
++	cbz		x9, .
++	br		x9
++	.align	3
++	.globl EXT(loader_stub_slot)
++LEXT(loader_stub_slot)
++Lloader_stub_slot:
++	.ascii	"XNULDRST"				// magic the loader searches for
++	.quad	0						// PA of the loader's return stub
++	.quad	0						// checkpoint number to stop at (0 = none)
++	.quad	0						// (physical - virtual) offset of the static kernel image
++
++#if defined(GENERIC_PSCI_SMP)
++/*
++ * The same for a core other than the boot processor, from its first
++ * instruction (reset_vector) until common_start gives it the kernel's
++ * vectors. The boot loader is not this core's to return to; it leaves a note
++ * of what happened where the processor that is waiting for it looks
++ * (psci_smp_start_cpu()) and switches itself off again.
++ *
++ * VBAR holds a physical address here too, so the note is addressed
++ * physically; the store goes straight to memory when the MMU is still off,
++ * and is sent there when it is not.
++ */
++	.align	11
++	.globl EXT(LowSecondaryExceptionVectorBase)
++LEXT(LowSecondaryExceptionVectorBase)
++	/* EL1 SP 0 */
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	/* EL1 SP1 */
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	/* EL0 64 */
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	/* EL0 32 */
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++
++	.align	3
++Lsecondary_early_exception:
++	// struct psci_smp_start_fault: { valid, MPIDR, ESR, ELR, FAR, LR, SP }
++	adrp	x9, EXT(psci_smp_start_fault)@page
++	add		x9, x9, EXT(psci_smp_start_fault)@pageoff
++	mrs		x10, MPIDR_EL1
++	str		x10, [x9, #8]
++	mrs		x10, ESR_EL1
++	str		x10, [x9, #16]
++	mrs		x10, ELR_EL1
++	str		x10, [x9, #24]
++	mrs		x10, FAR_EL1
++	str		x10, [x9, #32]
++	str		lr, [x9, #40]
++	mov		x10, sp
++	str		x10, [x9, #48]
++	mov		x10, #1
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++	// PSCI CPU_OFF, by the firmware's calling convention (psci_smp_hvc)
++	adrp	x9, EXT(psci_smp_hvc)@page
++	add		x9, x9, EXT(psci_smp_hvc)@pageoff
++	ldr		w9, [x9]
++	mov		x0, #0x0002
++	movk	x0, #0x8400, lsl #16
++	cbnz	w9, 1f
++	smc		#0
++	b		2f
++1:
++	hvc		#0
++2:
++	wfi											// it does not return; if it does, stay here
++	b		2b
++#endif /* defined(GENERIC_PSCI_SMP) */
+ 	.align 12, 0
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+@@ -452,22 +639,105 @@ start_cpu:
+  * Cold boot init routine.  Called from __start
+  *   x0 - Boot args
+  */
++/*
++ * LOADER_CHECKPOINT n
++ *   Bring-up aid: if the loader asked to stop at checkpoint n, return to it
++ *   right here (reason 2, code n). Usable while executing at physical
++ *   addresses, MMU off or on (V=P). Clobbers x0-x3, x9-x11.
++ */
++.macro LOADER_CHECKPOINT
++	adrp	x9, EXT(loader_stub_slot)@page
++	add		x9, x9, EXT(loader_stub_slot)@pageoff
++	ldr		x10, [x9, #16]
++	cmp		x10, #$0
++	b.ne	1f
++	mov		x0, #0
++	mov		x1, #0
++	mov		x2, #2
++	mov		x3, #$0
++	mrs		x11, SCTLR_EL1
++	bic		x11, x11, #1
++	msr		SCTLR_EL1, x11
++	isb
++	ldr		x9, [x9, #8]
++	br		x9
++1:
++.endmacro
++
+ 	.align 2
+ 	.globl EXT(start_first_cpu)
+ LEXT(start_first_cpu)
+ 
+-	// Unlock the core for debugging
+-	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+ 
+ 	mov		x20, x0
+ 	mov		x21, #0
+-
+-	// Set low reset vector before attempting any loads
++	LOADER_CHECKPOINT 1
++
++	// Early XNU entry marker: blue 24x24 square left of DarwinBoot's green marker.
++	// Video fields are physical and the loader entered with the MMU disabled.
++	ldr		x9, [x20, #0x28]
++	cbz		x9, Lxnu_marker_done
++	ldr		x10, [x20, #0x38]
++	ldr		x11, [x20, #0x40]
++	ldr		x12, [x20, #0x48]
++	subs	x13, x11, #160
++	b.lo	Lxnu_marker_done
++	subs	x12, x12, #48
++	b.lo	Lxnu_marker_done
++	madd	x14, x12, x10, x9
++	add		x14, x14, x13, lsl #2
++	mov		w15, #0xff
++	movk	w15, #0xff00, lsl #16
++	mov		x16, #24
++Lxnu_marker_row:
++	mov		x17, #96
++Lxnu_marker_pixel:
++	subs	x17, x17, #4
++	str		w15, [x14, x17]
++	b.ne	Lxnu_marker_pixel
++	add		x14, x14, x10
++	subs	x16, x16, #1
++	b.ne	Lxnu_marker_row
++	dsb		sy
++Lxnu_marker_done:
++
++	// Set low reset vector before attempting anything that might trap
++	// (under a third-party hypervisor even the OS lock write below can).
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	MSR_VBAR_EL1_X0
+ 
++	// Unlock the core for debugging
++	msr		OSLAR_EL1, xzr
++	LOADER_CHECKPOINT 2
++
++	// Correctly encoded red marker: checkpoint 2 passed.
++	ldr		x9, [x20, #0x28]
++	cbz		x9, Lxnu_marker2_done
++	ldr		x10, [x20, #0x38]
++	ldr		x11, [x20, #0x40]
++	ldr		x12, [x20, #0x48]
++	subs	x13, x11, #200
++	b.lo	Lxnu_marker2_done
++	subs	x12, x12, #48
++	b.lo	Lxnu_marker2_done
++	madd	x14, x12, x10, x9
++	add		x14, x14, x13, lsl #2
++	mov		w15, #0
++	movk	w15, #0xffff, lsl #16
++	mov		x16, #24
++Lxnu_marker2_row:
++	mov		x17, #96
++Lxnu_marker2_pixel:
++	subs	x17, x17, #4
++	str		w15, [x14, x17]
++	b.ne	Lxnu_marker2_pixel
++	add		x14, x14, x10
++	subs	x16, x16, #1
++	b.ne	Lxnu_marker2_row
++	dsb		sy
++Lxnu_marker2_done:
+ 
+ 	// Get the kernel memory parameters from the boot args
+ 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
+@@ -601,6 +871,17 @@ Lkernelcache_base_found:
+ 	 * Setup the V=P bootstrap mapping
+ 	 * x5 - total number of L2 entries to allocate
+ 	 */
++#if defined(MT6765)
++	/*
++	 * On MT6765 (dandelion), reserved EMI-MPU holes start at 0x70000000 (TEEI)
++	 * and 0x8D000000 (MD1 modem). Cap the early bootstrap mapping to 0x26000000
++	 * (608 MiB from Mach-O base 0x49004000 -> ends below 0x70000000) so TTBR0/TTBR1
++	 * never map holes; arm_vm_physmap_init() maps all valid RAM segments cleanly.
++	 */
++	MOV64	x6, 0x26000000
++	cmp		x24, x6
++	csel	x24, x6, x24, hi
++#endif
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	/* create_bootstrap_mapping(vbase, pbase, num_ents, L1 table, freeptr) */
+ 	create_bootstrap_mapping x0,  x4,  x5, x1, x2, x6, x10, x11, x12, x13
+@@ -612,7 +893,52 @@ Lkernelcache_base_found:
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+-
++	LOADER_CHECKPOINT 3
++
++	// Yellow marker: checkpoint 3 passed after bootstrap page-table construction.
++	ldr		x9, [x20, #0x28]
++	cbz		x9, Lxnu_marker3_done
++	ldr		x10, [x20, #0x38]
++	ldr		x11, [x20, #0x40]
++	ldr		x12, [x20, #0x48]
++	subs	x13, x11, #240
++	b.lo	Lxnu_marker3_done
++	subs	x12, x12, #48
++	b.lo	Lxnu_marker3_done
++	madd	x14, x12, x10, x9
++	add		x14, x14, x13, lsl #2
++	mov		w15, #0xff00
++	movk	w15, #0xffff, lsl #16
++	mov		x16, #24
++Lxnu_marker3_row:
++	mov		x17, #96
++Lxnu_marker3_pixel:
++	subs	x17, x17, #4
++	str		w15, [x14, x17]
++	b.ne	Lxnu_marker3_pixel
++	add		x14, x14, x10
++	subs	x16, x16, #1
++	b.ne	Lxnu_marker3_row
++	dsb		sy
++Lxnu_marker3_done:
++
++	// Temporarily map all three 2 MiB blocks covering the 4.5 MiB GOP framebuffer.
++	// The framebuffer is outside this XNU-owned 256 MiB window.
++	mov		x8, x1
++	ldr		x0, [x20, #0x28]
++	and		x0, x0, #(ARM_TTE_BLOCK_L2_MASK)
++	mov		x1, x0
++	and		x4, x0, #(ARM_TT_L1_INDEX_MASK)
++	lsr		x4, x4, #(ARM_TT_L1_SHIFT)
++	lsl		x4, x4, #(TTE_SHIFT)
++	add		x4, x8, x4
++	ldr		x2, [x4]
++	cbz		x2, Lxnu_framebuffer_map_done
++	and		x2, x2, #(ARM_TTE_TABLE_MASK)
++	mov		x3, #3
++	create_l2_block_entries x0, x1, x2, x3, x4, x5, x6, x7
++	dsb		ish
++Lxnu_framebuffer_map_done:
+ 	b		common_start
+ 
+ /*
+@@ -633,6 +959,33 @@ Lkernelcache_base_found:
+  */
+ common_start:
+ 
++	// Orange marker: execution reached common_start after checkpoint 3.
++	ldr		x9, [x20, #0x28]
++	cbz		x9, Lxnu_common_marker_done
++	ldr		x10, [x20, #0x38]
++	ldr		x11, [x20, #0x40]
++	ldr		x12, [x20, #0x48]
++	subs	x13, x11, #280
++	b.lo	Lxnu_common_marker_done
++	subs	x12, x12, #48
++	b.lo	Lxnu_common_marker_done
++	madd	x14, x12, x10, x9
++	add		x14, x14, x13, lsl #2
++	mov		w15, #0xa500
++	movk	w15, #0xffff, lsl #16
++	mov		x16, #24
++Lxnu_common_marker_row:
++	mov		x17, #96
++Lxnu_common_marker_pixel:
++	subs	x17, x17, #4
++	str		w15, [x14, x17]
++	b.ne	Lxnu_common_marker_pixel
++	add		x14, x14, x10
++	subs	x16, x16, #1
++	b.ne	Lxnu_common_marker_row
++	dsb		sy
++Lxnu_common_marker_done:
++
+ #if HAS_NEX_PG
+ 	mov x19, lr
+ 	bl		EXT(set_nex_pg)
+@@ -686,7 +1039,10 @@ common_start:
+ 	dsb		ish
+ 
+ 
+-#if defined(BCM2837)
++#if defined(BCM2837) && defined(BCM2837_CORE_TIMER_ROUTING)
++	// Raspberry Pi 3 only: pokes the SoC's local-interrupt block at a fixed
++	// physical address (0x4000004X). Fatal on any other board, so it is
++	// disabled unless explicitly requested.
+ 	// Setup timer interrupt routing; must be done before MMU is enabled
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+ 	and		x15, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+@@ -740,10 +1096,74 @@ common_start:
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++	cbnz	x21, 1f								// boot CPU cold start only
++	LOADER_CHECKPOINT 4
++
++	// Magenta marker: checkpoint 4 passed, immediately before enabling the MMU.
++	ldr		x9, [x20, #0x28]
++	cbz		x9, Lxnu_checkpoint4_marker_done
++	ldr		x10, [x20, #0x38]
++	ldr		x11, [x20, #0x40]
++	ldr		x12, [x20, #0x48]
++	subs	x13, x11, #320
++	b.lo	Lxnu_checkpoint4_marker_done
++	subs	x12, x12, #48
++	b.lo	Lxnu_checkpoint4_marker_done
++	madd	x14, x12, x10, x9
++	add		x14, x14, x13, lsl #2
++	mov		w15, #0xff
++	movk	w15, #0xffff, lsl #16
++	mov		x16, #24
++Lxnu_checkpoint4_marker_row:
++	mov		x17, #96
++Lxnu_checkpoint4_marker_pixel:
++	subs	x17, x17, #4
++	str		w15, [x14, x17]
++	b.ne	Lxnu_checkpoint4_marker_pixel
++	add		x14, x14, x10
++	subs	x16, x16, #1
++	b.ne	Lxnu_checkpoint4_marker_row
++	dsb		sy
++Lxnu_checkpoint4_marker_done:
++1:
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++	cbnz	x21, 1f
++	LOADER_CHECKPOINT 5
++	MOV64   x0, SCTLR_EL1_DEFAULT				// restore what the checkpoint clobbered
++
++	// Cyan marker: checkpoint 5 passed after enabling MMU and caches.
++	ldr		x9, [x20, #0x28]
++	cbz		x9, Lxnu_checkpoint5_marker_done
++	ldr		x10, [x20, #0x38]
++	ldr		x11, [x20, #0x40]
++	ldr		x12, [x20, #0x48]
++	subs	x13, x11, #360
++	b.lo	Lxnu_checkpoint5_marker_done
++	subs	x12, x12, #48
++	b.lo	Lxnu_checkpoint5_marker_done
++	madd	x14, x12, x10, x9
++	add		x14, x14, x13, lsl #2
++	mov		w15, #0xffff
++	movk	w15, #0xff00, lsl #16
++	mov		x16, #24
++Lxnu_checkpoint5_marker_row:
++	mov		x17, #96
++Lxnu_checkpoint5_marker_pixel:
++	subs	x17, x17, #4
++	str		w15, [x14, x17]
++	b.ne	Lxnu_checkpoint5_marker_pixel
++	dc		civac, x14
++	add		x4, x14, #64
++	dc		civac, x4
++	add		x14, x14, x10
++	subs	x16, x16, #1
++	b.ne	Lxnu_checkpoint5_marker_row
++	dsb		sy
++Lxnu_checkpoint5_marker_done:
++1:
+ 
+ #if !VMAPPLE
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -113,6 +113,11 @@ static struct {
+ extern int serial_getc(void);
+ extern void serial_putc_options(char, bool);
+ 
++#if defined(__arm64__) && (DEVELOPMENT || DEBUG)
++extern bool arm_framebuffer_console_enabled(void);
++extern void arm_framebuffer_log_putc(char);
++#endif
++
+ #if DEBUG || DEVELOPMENT
+ TUNABLE(bool, allow_printf_from_interrupts_disabled_context, "nointr_consio", false);
+ #else
+@@ -590,6 +595,12 @@ console_write(char *str, int size)
+ void
+ console_write_unbuffered(char c)
+ {
++#if defined(__arm64__) && (DEVELOPMENT || DEBUG)
++	if (arm_framebuffer_console_enabled()) {
++		arm_framebuffer_log_putc(c);
++		return;
++	}
++#endif
+ 	_cnputc(c, true);
+ }
+ 
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2855,8 +2855,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 			gc_acquired = TRUE;
+ 		} else {
+ 			if (makeMapping) {
+-#if HAS_UCNORMAL_MEM
++#if HAS_UCNORMAL_MEM || defined(BCM2837) || defined(MT6765)
+ 				/*
++				 * (Generic ARM boards too: scrolling reads the framebuffer
++				 * back, and as device memory that is one bus access per
++				 * word - seconds per line on a phone-sized screen.)
++				 *
+ 				 * Framebuffers would normally use VM_WIMG_RT, which
+ 				 * io_map doesn't support.  However this buffer is set up
+ 				 * by the bootloader and doesn't require D$ cleaning, so
+@@ -2875,6 +2879,10 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 				newVideoVirt = ml_io_map_unmappable((vm_map_offset_t)new_vinfo.v_physaddr, newMapSize, flags);   /* Allocate address space for framebuffer */
+ 			}
+ 			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
++#if defined(__arm64__) && (DEVELOPMENT || DEBUG)
++			extern void arm_framebuffer_log_set_base(unsigned long va);
++			arm_framebuffer_log_set_base((unsigned long)new_vinfo.v_baseaddr);
++#endif
+ 		}
+ 
+ #if defined(__x86_64__)
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -169,6 +169,15 @@ pe_init_fiq()
+ 	__builtin_arm_wsr64("ICC_IGRPEN0_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);
+ }
++#elif defined(GENERIC_GIC_V3_IRQ)
++/* Generic boards: Group 1 IRQs through a GICv3, see osfmk/arm64/gic_v3_irq.c */
++extern void gic_v3_irq_cpu_init(void);
++
++void
++pe_init_fiq()
++{
++	gic_v3_irq_cpu_init();
++}
+ #else
+ void
+ pe_init_fiq()
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -29,6 +29,8 @@ SECURITY_READ_ONLY_LATE(bool) enable_dklog_serial_output = false;
+ static SIMPLE_LOCK_DECLARE(kprintf_lock, 0);
+ 
+ static void serial_putc_crlf(char c);
++extern void loader_log_putc(char c);
++extern void mt6577_uart_putc(char c);
+ 
+ __startup_func
+ static void
+@@ -158,8 +160,11 @@ serial_putc_crlf(char c)
+ {
+ 	if (c == '\n') {
+ 		uart_putc('\r');
++		mt6577_uart_putc('\r');
+ 	}
++	loader_log_putc(c);
+ 	uart_putc(c);
++	mt6577_uart_putc(c);
+ }
+ 
+ void
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -11,6 +11,11 @@
+ #define BCM2837
+ #define BCM2837_BRINGUP
+ #define ARM_ARCH_TIMER
++#define GENERIC_GIC_V3_IRQ                 1 /* interrupts via GICv3 Group 1, see osfmk/arm64/gic_v3_irq.c */
++#define GENERIC_PSCI_SMP                  1 /* more cores are started through PSCI, see osfmk/arm64/psci_smp.c */
++
++/* Cortex-A53 is ARMv8.0-A and does not implement PSTATE.PAN. */
++#define __ARM_PAN_AVAILABLE__     0
+ 
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
+@@ -22,6 +27,12 @@
+ #ifndef ASSEMBLER
+ 
+ #define PI3_UART
++#define VMAPPLE_UART                    /* PL011, as found on QEMU virt */
++#define MT6577_UART                     1 /* MediaTek MT6577 UART (MT6768 / Helio G85) */
++#define MT6768_UART_PADDR               0x11002000ULL
++#define MT6768_GICD_PADDR               0x0C000000ULL
++#define MT6768_GICR_PADDR               0x0C040000ULL
++#define MT6768_DRAM_PADDR               0x40000000ULL
+ 
+ #define PI3_BREAK                               asm volatile("brk #0");
+ 
+@@ -60,8 +71,11 @@
+ #define BCM2837_PUT32(addr, value) do { *((volatile uint32_t *) addr) = value; } while(0)
+ #define BCM2837_GET32(addr) *((volatile uint32_t *) addr)
+ 
+-#define PLATFORM_PANIC_LOG_PADDR        0x3c0fc000
+-#define PLATFORM_PANIC_LOG_SIZE         16384        // 16kb
++/*
++ * No fixed PLATFORM_PANIC_LOG_PADDR: the Raspberry Pi address (0x3c0fc000) is
++ * not RAM on other boards. The panic log region comes from the device tree
++ * instead (/pram and /chosen/embedded-panic-log-size), like on Apple devices.
++ */
+ #endif /* ! ASSEMBLER */
+ 
+ #endif /* ! _PEXPERT_ARM_BCM2837_H */
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -17,7 +17,8 @@ PRIVATE_KERNELFILES = \
+ 	boot.h \
+ 	H13.h \
+ 	VMAPPLE.h \
+-	BCM2837.h
++	BCM2837.h \
++	MT6765.h
+ 
+ 
+ # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -91,12 +91,21 @@
+ #include <pexpert/arm64/BCM2837.h>
+ 
+ #define MAX_L2_CLINE                   6
+-#define MAX_CPUS                       4
++#define MAX_CPUS                       8 /* the Raspberry Pi has four; the boards this runs on now have up to eight */
+ #define MAX_CPU_CLUSTERS               1
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+ 
++#ifdef ARM64_BOARD_CONFIG_MT6765
++#include <pexpert/arm64/MT6765.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               1
++#define CORE_NCTRS                     8 /* placeholder until MT6765 PMU support is validated */
++#endif  /* ARM64_BOARD_CONFIG_MT6765 */
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 

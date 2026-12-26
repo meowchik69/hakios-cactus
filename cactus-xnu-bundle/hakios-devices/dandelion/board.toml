@@ -1,0 +1,6 @@
+# Xiaomi Redmi 9A (M2006C3LC, dandelion), Helio G25 / MT6762G.
+# Bare-metal HakiOS U-Boot + shim path: kernel-side eMMC root and var_store enabled.
+name = "dandelion"
+description = "Xiaomi Redmi 9A (M2006C3LC)"
+soc = "mt6765"
+features = ["emmc-msdc", "touch-nt36525b", "keys-mt6357"]
