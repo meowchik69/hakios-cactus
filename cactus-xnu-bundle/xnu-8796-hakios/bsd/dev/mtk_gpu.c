@@ -301,53 +301,7 @@ mfgpll_enable_target(vm_offset_t apmixed, uint32_t target_mhz)
 
 	uint32_t post_con1 = rd32(apmixed, APMIXED_MFGPLL_CON1);
 	uint32_t mhz = pll_con1_to_mhz(post_con1);
-	if (mhz < 450u) {
-		/*
-		 * Direct MFGPLL_CON1[26:0] write was ignored (MT6761 HW-latched): hop DDS via FHCTL3
-		 * matching Linux mt_freqhopping.c mt_fh_hal_hopping(FH_PLL3, target_dds).
-		 */
-		uint32_t cur_pd_shift = (post_con1 >> 24) & 7u;
-		uint32_t hop_vco = target_mhz << cur_pd_shift;
-		if (hop_vco > 3800u) {
-			hop_vco = 3800u;
-		}
-		uint32_t hop_dds = ((hop_vco << 14) / 26u) & 0x3fffffu;
-		uint32_t hp_pre = rd32(apmixed, FHCTL_HP_EN);
-
-		wr32(apmixed, FHCTL_CLK_CON, rd32(apmixed, FHCTL_CLK_CON) | (1u << 3));
-		wr32(apmixed, FHCTL_RST_CON, rd32(apmixed, FHCTL_RST_CON) & ~(1u << 3));
-		delay(2);
-		wr32(apmixed, FHCTL_RST_CON, rd32(apmixed, FHCTL_RST_CON) | (1u << 3));
-		delay(2);
-		wr32(apmixed, FHCTL3_UPDNLMT, 0u);
-		wr32(apmixed, FHCTL3_DDS, (post_con1 & 0x3fffffu) | (1u << 31));
-		wr32(apmixed, FHCTL3_CFG, (1u << 2) | (1u << 0));
-		wr32(apmixed, FHCTL_SLOPE0, 0x06003c97u);
-		wr32(apmixed, FHCTL_HP_EN, hp_pre | (1u << 3));
-		delay(5);
-		wr32(apmixed, FHCTL3_DVFS, hop_dds | (1u << 31));
-		for (uint32_t i = 0; i < 200u; i++) {
-			if ((rd32(apmixed, FHCTL3_MON) & 0x3fffffu) == hop_dds) {
-				break;
-			}
-			delay(10);
-		}
-		uint32_t mon = rd32(apmixed, FHCTL3_MON);
-		uint32_t wb = (post_con1 & ~0x3fffffu) | (mon & 0x3fffffu) | PLL_PCW_CHG;
-		wr32(apmixed, APMIXED_MFGPLL_CON1, wb);
-		delay(20);
-		/* Keep FHCTL3 driving MFGPLL if MON latched target DDS while CON1 stayed locked! */
-		post_con1 = rd32(apmixed, APMIXED_MFGPLL_CON1);
-		uint32_t mon_mhz = pll_con1_to_mhz((cur_pd_shift << 24) | (mon & 0x3fffffu));
-		if ((mon & 0x3fffffu) == hop_dds && pll_con1_to_mhz(post_con1) < 450u) {
-			mhz = mon_mhz;
-		} else {
-			wr32(apmixed, FHCTL_HP_EN, hp_pre & ~(1u << 3));
-			mhz = pll_con1_to_mhz(post_con1);
-		}
-		hakios_keep("mtk_gpu: FHCTL3 hop CON1=%#x MON=%#x HP=%#x->%#x (%u MHz)",
-		    post_con1, mon, hp_pre, rd32(apmixed, FHCTL_HP_EN), mhz);
-	}
+	/* Keep clean native PLL clock (350 MHz @ 800 mV on MT6761 SEG1; FHCTL3 474 MHz causes shader artifacts & CTX_RESET). */
 	hakios_keep("mtk_gpu: MFGPLL post CON0=%#x CON1=%#x (%u MHz)",
 	    rd32(apmixed, APMIXED_MFGPLL_CON0), post_con1, mhz);
 	return mhz;
